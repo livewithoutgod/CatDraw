@@ -32,6 +32,7 @@ import asyncio
 import shutil
 import sys
 import os
+import time
 from datetime import datetime
 
 # ============================================================
@@ -246,6 +247,23 @@ class DataStore:
 class VoiceEngine:
     def __init__(self):
         self.last_error = ""
+        # 并发保护：同一时刻只有一个线程访问音频硬件 / COM 语音引擎
+        self._lock = threading.Lock()
+        # 自增任务号：新播报抢占旧播报
+        self._speech_seq = 0
+
+    def _stop_current(self):
+        """抢占：立即打断正在播放的 pygame 音频（不持锁，pygame 自有全局状态）"""
+        try:
+            import pygame
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()
+        except Exception:
+            pass
+
+    def _is_stale(self, seq):
+        """判断该任务是否已被更新的播报取代"""
+        return seq is not None and seq != self._speech_seq
 
     @staticmethod
     def spoken_name(name):
@@ -279,24 +297,37 @@ class VoiceEngine:
             pass
 
     def speak(self, text, timbre, mode, status_cb=None):
-        """在后台线程调用"""
+        """后台线程调用：新播报先抢占旧播报，再串行完成合成与播放"""
+        # 抢占：任务号自增 + 立即打断当前 pygame 播放
+        self._speech_seq += 1
+        seq = self._speech_seq
+        self._stop_current()
+
+        # 合成前检查：已被更新任务取代则直接跳过
+        if self._is_stale(seq):
+            return False
+
         if mode == "在线自然语音":
-            ok, err = self._speak_edge(text, timbre)
+            ok, err = self._speak_edge(text, timbre, seq=seq)
             if ok:
                 self.last_error = ""
-                if status_cb:
+                if status_cb and not self._is_stale(seq):
                     status_cb("语音：在线播报完成")
                 return True
             self.last_error = err
             self._log_error(f"[在线失败] {timbre}: {err}")
-            if status_cb:
+            if status_cb and not self._is_stale(seq):
                 short = err.split(":")[0][:40]
                 status_cb(f"语音：在线失败（{short}），已切换本地")
         else:
             if status_cb:
                 status_cb("语音：本地播报中…")
-        ok, err = self._speak_local(text, timbre)
-        if status_cb:
+
+        # 在线合成期间可能已被抢占，降级前再查一次
+        if self._is_stale(seq):
+            return False
+        ok, err = self._speak_local(text, timbre, seq=seq)
+        if status_cb and not self._is_stale(seq):
             status_cb("语音：播报完成" if ok else f"语音：本地也失败（{err[:40]}）")
         return ok
 
@@ -310,7 +341,7 @@ class VoiceEngine:
             self._log_error(f"[在线自检失败] {timbre}: {err}")
         return ok, err
 
-    def _speak_edge(self, text, timbre):
+    def _speak_edge(self, text, timbre, seq=None):
         try:
             import edge_tts
             cfg = TIMBRES.get(timbre, TIMBRES["云希·活力男声"])
@@ -326,10 +357,19 @@ class VoiceEngine:
                 )
                 await comm.save(str(tmp))
 
+            # 合成前（后台线程）检查是否已被新任务取代
+            if self._is_stale(seq):
+                return False, "已被新播报取代"
             asyncio.run(_gen())
             if not tmp.exists() or tmp.stat().st_size < 1000:
                 return False, "合成音频为空"
-            result = self._play_mp3(str(tmp))
+            # 合成耗时，播放前复查；持锁播放，避免与其他线程混音
+            if self._is_stale(seq):
+                return False, "已被新播报取代"
+            with self._lock:
+                if self._is_stale(seq):
+                    return False, "已被新播报取代"
+                result = self._play_mp3(str(tmp))
             try:
                 tmp.unlink()
             except Exception:
@@ -360,8 +400,34 @@ class VoiceEngine:
             except Exception:
                 pass
 
+    def _speak_local(self, text, timbre, seq=None):
+        # pyttsx3 / SAPI5 基于 COM，必须串行且单次 CoInitialize/CoUninitialize 配对
+        if self._is_stale(seq):
+            return False, "已被新播报取代"
+        with self._lock:
+            if self._is_stale(seq):
+                return False, "已被新播报取代"
+            com_ready = False
+            try:
+                try:
+                    import pythoncom
+                    pythoncom.CoInitialize()
+                    com_ready = True
+                except Exception:
+                    pass  # 非 Windows 或无 pywin32 时忽略，pyttsx3 可能仍可用
+                return self._speak_local_locked(text, timbre)
+            except Exception as e:
+                return False, f"{type(e).__name__}: {e}"
+            finally:
+                if com_ready:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+
     @staticmethod
-    def _speak_local(text, timbre):
+    def _speak_local_locked(text, timbre):
+        """已在 _lock 内、且已完成 COM 初始化时调用"""
         try:
             import pyttsx3
             cfg = TIMBRES.get(timbre, TIMBRES["云希·活力男声"])
@@ -812,6 +878,8 @@ class CatDrawApp(ctk.CTk):
         self.custom_repeat = bool(self.settings.get("custom_repeat", True))
         self.custom_cooldown = int(self.settings.get("custom_cooldown", 5))
         self.current_page = "welcome"
+        # 启停防抖：忽略 250ms 内的重复触发（手抖双击空格等）
+        self._last_toggle_ts = 0.0
         self.voice = VoiceEngine()
 
         self.build_ui()
@@ -877,6 +945,9 @@ class CatDrawApp(ctk.CTk):
             self.refresh_draw_status()
         elif page == "welcome":
             self.refresh_welcome()
+        elif page == "rule":
+            # 冷却池在抽签时变化，切回规则页需同步最新状态
+            self.refresh_cooldown_label()
         elif page == "history":
             self.refresh_history()
 
@@ -980,6 +1051,11 @@ class CatDrawApp(ctk.CTk):
                  f"{self.settings.get('voice_timbre')} · {self.settings.get('voice_scene')}")
 
     def toggle_rolling(self):
+        # 防抖：250ms 内的重复触发直接忽略，避免刚停下又被立刻启动
+        now = time.monotonic()
+        if now - self._last_toggle_ts < 0.25:
+            return
+        self._last_toggle_ts = time.monotonic()
         if not self.draw_list:
             messagebox.showwarning("提示", "池内无数据，请先在【名单配置】里生成或载入名单。")
             return
@@ -1485,8 +1561,14 @@ class CatDrawApp(ctk.CTk):
                 self.current_list_name = Path(path).stem
                 self.refresh_preview(p_box, l_count, b_ok)
             elif ext == ".txt":
-                with open(path, "r", encoding="utf-8") as f:
-                    self.temp_list = list(dict.fromkeys(l.strip() for l in f if l.strip()))
+                # 中文 Windows 的 TXT 常见 GBK/GB18030；先试 utf-8-sig（兼容 BOM），失败自动回退
+                try:
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        lines = f.readlines()
+                except UnicodeDecodeError:
+                    with open(path, "r", encoding="gb18030") as f:
+                        lines = f.readlines()
+                self.temp_list = list(dict.fromkeys(l.strip() for l in lines if l.strip()))
                 self.current_list_name = Path(path).stem
                 self.refresh_preview(p_box, l_count, b_ok)
         except Exception as e:
