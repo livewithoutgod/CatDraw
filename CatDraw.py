@@ -14,7 +14,7 @@
   6. 播报特效可选（11 种，含无）：星光闪烁 / 彩带飘落 / 烟花绽放 / 流星划过 /
      呼吸光晕 / 聚光灯 / 心跳缩放 / 文字弹入 / 彩虹渐变 / 轻柔晃动等。
   7. 抽签历史落盘到 C:/CatDraw/History，可查看、可清空。
-  8. 首次运行仍在 C:/CatDraw 建立数据目录；最终仍打包为单个 exe。
+  8. 首次运行优先在 C:/CatDraw 建立数据目录，C 盘根目录被拒时退到用户主目录（仍在 C 盘），保证双击即用；最终仍打包为单个 exe。
 
 依赖（见 requirements.txt）：
   customtkinter, edge-tts, pygame, pyttsx3, pandas, python-docx
@@ -30,13 +30,43 @@ import random
 import threading
 import asyncio
 import shutil
+import sys
+import os
 from datetime import datetime
 
 # ============================================================
 # 全局常量
 # ============================================================
 VERSION = "2.0"
-BASE_PATH = Path("C:/CatDraw")
+
+
+def _resolve_base_path(primary=None):
+    """优先 C:/CatDraw；C 盘根目录被拒时退到用户主目录（仍在 C 盘，且有写权限）。
+    用户主目录也不可用时，最后才退到 exe 同目录。保证「双击即用」不受权限策略影响。"""
+    primary = Path("C:/CatDraw") if primary is None else Path(primary)
+    try:
+        primary.mkdir(parents=True, exist_ok=True)
+        probe = primary / "_write_test.tmp"
+        probe.write_text("ok", encoding="ascii")
+        probe.unlink()
+        return primary
+    except Exception:
+        pass
+    # 用户主目录：C:\Users\<用户名>，通常在 C 盘且当前用户必有写权限
+    home = Path(os.path.expanduser("~")) / "CatDraw"
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+        probe = home / "_write_test.tmp"
+        probe.write_text("ok", encoding="ascii")
+        probe.unlink()
+        return home
+    except Exception:
+        pass
+    # 极端兜底：exe 所在目录（onefile 下 sys.executable 即 exe 本身）
+    return Path(getattr(sys, "executable", __file__)).resolve().parent / "CatDraw"
+
+
+BASE_PATH = _resolve_base_path()
 SUB_DIRS = ("Lists", "Config", "History", "Resources")
 SETTINGS_FILE = BASE_PATH / "Config" / "settings.json"
 HISTORY_FILE = BASE_PATH / "History" / "draw_history.json"
@@ -737,7 +767,10 @@ class CatDrawApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         for sub in SUB_DIRS:
-            (BASE_PATH / sub).mkdir(parents=True, exist_ok=True)
+            try:
+                (BASE_PATH / sub).mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
 
         self.store = DataStore(BASE_PATH)
         self.settings = self.store.load_settings()
@@ -892,7 +925,8 @@ class CatDrawApp(ctk.CTk):
                 f"抽签规则      {self.selected_rule}\n"
                 f"语音方案      {self.settings.get('voice_mode')}\n"
                 f"音色 / 场景   {self.settings.get('voice_timbre')} / {self.settings.get('voice_scene')}\n"
-                f"播报特效      {self.settings.get('effect')}")
+                f"播报特效      {self.settings.get('effect')}\n"
+                f"数据目录      {BASE_PATH}")
         self.welcome_info.configure(text=text)
 
     # ------------------------------------------------------------
